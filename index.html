@@ -50,8 +50,7 @@ video{width:100%;border-radius:12px;background:#000;max-height:45vh;object-fit:c
 <nav id="nav"></nav>
 <div id="sheets"></div>
 <input type="file" id="photo" accept="image/*" capture="environment" hidden>
-<script src="https://cdn.jsdelivr.net/npm/@zxing/library@0.21.3/umd/index.min.js"></script>
-<script src="https://cdn.jsdelivr.net/npm/@ericblade/quagga2@1.8.4/dist/quagga.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@undecaf/zbar-wasm@0.11.0/dist/inlined/index.js"></script>
 <script>
 'use strict';
 const $=(s,r=document)=>r.querySelector(s);
@@ -93,9 +92,9 @@ async function searchFood(q){
     return{list:local.concat((j.products||[]).map(fromOff).filter(x=>x.kcal)),online:true}}
   catch(e){return{list:local,online:false}}}
 async function byCode(code){
-  const own=S.own.find(x=>x.code===code);if(own)return{food:own};
+  const own=S.own.find(x=>x.code===code)||S.cache?.[code];if(own)return{food:own};
   try{const j=await getJson(OFF+'/api/v2/product/'+encodeURIComponent(code)+'.json?fields='+fields);
-    if(j.status===1){const food=fromOff(Object.assign({code},j.product));if(food.kcal)return{food}}return{}}
+    if(j.status===1){const food=fromOff(Object.assign({code},j.product));if(food.kcal){(S.cache||={})[code]=food;save();return{food}}}return{}}
   catch(e){return{offline:true}}}
 
 /* ---------- Sheets ---------- */
@@ -151,29 +150,60 @@ async function found(code,done){
   const el=sheet(`<h2>${r.offline?'Keine Verbindung':'Nicht gefunden'}</h2><p>Barcode: <b>${esc(code)}</b></p><p class="mute">${r.offline?'Die Produktdatenbank ist gerade nicht erreichbar.':'Dieses Produkt fehlt in der Datenbank oder hat keine Nährwerte. Trag sie einmal ein, dann erkennt die App den Barcode künftig.'}</p>${r.offline?'<button class="pri wide" id="again">Nochmal versuchen</button>':''}<button class="wide" id="m">Werte selbst eintragen</button>`);
   if(r.offline)$('#again',el).onclick=()=>{close(el);found(code,done)};
   $('#m',el).onclick=()=>{close(el);manual(done,code)}}
+const canvas=document.createElement('canvas'),ctx=canvas.getContext('2d',{willReadFrequently:true});
+/* liest einen Ausschnitt (sx,sy,sw,sh) und liefert die Produktnummer oder null */
+async function readCode(src,sx,sy,sw,sh,width){
+  const k=Math.min(1,width/sw);canvas.width=Math.round(sw*k);canvas.height=Math.round(sh*k);
+  ctx.drawImage(src,sx,sy,sw,sh,0,0,canvas.width,canvas.height);
+  const found=await zbarWasm.scanImageData(ctx.getImageData(0,0,canvas.width,canvas.height));
+  for(const f of found){const c=f.decode();if(/^(\d{8}|\d{12,14})$/.test(c)&&/EAN|UPC|ISBN/.test(f.typeName))return c}
+  return null}
 function scanner(done){
-  const el=sheet(`<h2>Barcode scannen</h2><video id="v" playsinline muted hidden></video><div id="st" class="mute"></div>
-  <button class="pri wide" id="live">Live-Scanner starten</button><button class="wide" id="shot">Barcode fotografieren</button>
+  const el=sheet(`<h2>Barcode scannen</h2><div style="position:relative" id="cam" hidden><video id="v" playsinline muted autoplay></video><div style="position:absolute;left:10%;right:10%;top:30%;bottom:30%;border:3px solid #35c48c;border-radius:12px;pointer-events:none"></div></div>
+  <div id="st" class="mute" role="status" style="margin-top:8px">Kamera startet …</div>
+  <div class="row" style="margin-top:8px"><button class="grow" id="zoom" hidden>Zoom 1×</button><button class="grow" id="torch" hidden>Licht an</button></div>
+  <button class="pri wide" id="live" hidden>Kamera nochmal starten</button><button class="wide" id="shot">Barcode fotografieren</button>
   <label for="code">Oder Nummer eintippen</label><form class="row"><input id="code" class="grow" inputmode="numeric" placeholder="Ziffern unter dem Strichcode"><button>Los</button></form>`);
-  const st=t=>{const s=$('#st',el);if(s)s.textContent=t};
-  let reader=null;el._stop=()=>{reader?.reset();reader=null};
+  const st=t=>$('#st',el).textContent=t;
+  let stream=null,run=0;
+  el._stop=()=>{run++;stream?.getTracks().forEach(t=>t.stop());stream=null};
   const hit=code=>{if(!el.isConnected)return;navigator.vibrate?.(60);close(el);found(code,done)};
-  $('#live',el).onclick=async()=>{
-    if(!window.ZXing)return st('Scanner konnte nicht geladen werden.');
-    el._stop();const v=$('#v',el);v.hidden=false;st('Halte den Barcode ruhig vor die Kamera.');
-    try{reader=new ZXing.BrowserMultiFormatReader();
-      await reader.decodeFromConstraints({video:{facingMode:'environment'}},v,res=>{if(res)hit(res.getText())})}
-    catch(e){v.hidden=true;el._stop();st('Live-Kamera ist hier nicht verfügbar. Nimm „Barcode fotografieren“.')}};
-  $('#shot',el).onclick=()=>{el._stop();$('#v',el).hidden=true;const p=$('#photo');p.value='';
-    p.onchange=()=>{const file=p.files[0];if(!file)return;st('Lese Barcode …');decodePhoto(file,code=>code?hit(code):st('Kein Barcode erkannt. Näher ran, gerade halten und nochmal.'))};p.click()};
-  $('form',el).onsubmit=e=>{e.preventDefault();const c=$('#code',el).value.replace(/\D/g,'');if(c)hit(c)}}
-function decodePhoto(file,cb){
-  if(!window.Quagga)return cb(null);
-  const url=URL.createObjectURL(file),sizes=[800,1280,1920];
-  const attempt=i=>{if(i>=sizes.length){URL.revokeObjectURL(url);return cb(null)}
-    try{Quagga.decodeSingle({src:url,numOfWorkers:0,locate:true,inputStream:{size:sizes[i]},decoder:{readers:['ean_reader','ean_8_reader','upc_reader','upc_e_reader']}},r=>{const c=r?.codeResult?.code;if(c){URL.revokeObjectURL(url);cb(c)}else attempt(i+1)})}
-    catch(e){attempt(i+1)}};
-  attempt(0)}
+  async function live(){
+    el._stop();const me=run,v=$('#v',el);$('#live',el).hidden=true;
+    const fail=t=>{el._stop();$('#cam',el).hidden=true;$('#zoom',el).hidden=$('#torch',el).hidden=true;$('#live',el).hidden=false;st(t)};
+    if(!window.zbarWasm)return fail('Scanner konnte nicht geladen werden. Prüf deine Internetverbindung und öffne die App neu.');
+    try{
+      const s=await navigator.mediaDevices.getUserMedia({audio:false,video:{facingMode:{ideal:'environment'},width:{ideal:1920},height:{ideal:1080}}});
+      if(me!==run||!el.isConnected)return s.getTracks().forEach(t=>t.stop());
+      stream=s;v.srcObject=s;$('#cam',el).hidden=false;await v.play();
+    }catch(e){return fail(e.name==='NotAllowedError'?'Kamera nicht erlaubt. Erlaube sie in den iPhone-Einstellungen oder nutz „Barcode fotografieren“.':'Kamera startet nicht ('+e.name+'). Nutz „Barcode fotografieren“.')}
+    if(me!==run||!stream)return;
+    st('Barcode in den Rahmen halten, etwa 15–20 cm Abstand.');
+    const track=stream.getVideoTracks()[0],caps=track.getCapabilities?.()||{};
+    const set=o=>track.applyConstraints({advanced:[o]}).catch(()=>{});
+    /* 2x Zoom: das iPhone stellt sehr nah schlecht scharf */
+    if(caps.zoom?.max>=2){let z=2;const b=$('#zoom',el),apply=()=>{set({zoom:z});b.textContent='Zoom '+z+'×'};b.hidden=false;b.onclick=()=>{z=z===2?1:2;apply()};apply()}
+    if(caps.torch){let on=false;const b=$('#torch',el);b.hidden=false;b.onclick=()=>{on=!on;set({torch:on});b.textContent=on?'Licht aus':'Licht an'}}
+    let n=0,last='';
+    const tick=async()=>{if(me!==run||!el.isConnected)return;
+      const w=v.videoWidth,h=v.videoHeight;
+      if(w){try{const full=++n%3===0;const c=full?await readCode(v,0,0,w,h,1600):await readCode(v,w*.1,h*.25,w*.8,h*.5,1600);
+          if(me!==run)return;
+          /* zweimal dieselbe Nummer = sicher gelesen */
+          if(c){if(c===last)return hit(c);last=c}}catch(e){}}
+      setTimeout(tick,60)};
+    tick()}
+  $('#live',el).onclick=live;
+  $('#shot',el).onclick=()=>{el._stop();$('#cam',el).hidden=true;$('#zoom',el).hidden=$('#torch',el).hidden=true;$('#live',el).hidden=false;st('');const p=$('#photo');p.value='';
+    p.onchange=async()=>{const file=p.files[0];if(!file)return;st('Lese Barcode …');const c=await decodePhoto(file);c?hit(c):st('Kein Barcode erkannt. Näher ran, gerade halten und nochmal.')};p.click()};
+  $('form',el).onsubmit=e=>{e.preventDefault();const c=$('#code',el).value.replace(/\D/g,'');if(c)hit(c)};
+  live()}
+async function decodePhoto(file){
+  const url=URL.createObjectURL(file),img=new Image();
+  try{img.src=url;await img.decode();const w=img.naturalWidth,h=img.naturalHeight;
+    for(const width of[1600,1000,2400,600]){const c=await readCode(img,0,0,w,h,width);if(c)return c}
+    return null}
+  catch(e){return null}finally{URL.revokeObjectURL(url)}}
 
 /* ---------- Rezepte ---------- */
 function picker(done){
@@ -212,6 +242,7 @@ home(){
   const list=S.days[dayKey(date)]||[],t=sum(list),g=S.goal,rest=g.kcal-t.kcal;
   const today=dayKey(date)===dayKey(new Date());
   return `<div class="row"><button class="ico" data-a="prev" aria-label="Vorheriger Tag">‹</button><h1 class="grow" style="text-align:center">${today?'Heute':date.toLocaleDateString('de-DE',{weekday:'short',day:'numeric',month:'long'})}</h1><button class="ico" data-a="next" aria-label="Nächster Tag" ${today?'disabled style="opacity:.3"':''}>›</button></div>
+  <button class="pri wide" data-a="scan" style="margin:0 0 12px">📷 Barcode scannen</button>
   <div class="card"><div class="big">${fmt(t.kcal)}</div><div>von <b>${fmt(g.kcal)} kcal</b></div>${bar(t.kcal,g.kcal,'var(--acc)')}<div class="mute">${rest>=0?'Noch '+fmt(rest)+' kcal':fmt(-rest)+' kcal über dem Ziel'}</div></div>
   <div class="card">${[['p','Eiweiß'],['c','Kohlenhydrate'],['f','Fett']].map(([k,n])=>`<div style="margin:6px 0 12px"><div class="row"><b class="grow">${n}</b><span>${fmt(t[k])} / ${fmt(g[k])} g</span></div>${bar(t[k],g[k],'var(--'+k+')')}</div>`).join('')}</div>
   <div class="card stats"><div><b>${fmt(t.sugar,1)} g</b><span class="mute">Zucker</span></div><div><b>${fmt(t.fiber,1)} g</b><span class="mute">Ballaststoffe</span></div><div><b>${fmt(t.salt,2)} g</b><span class="mute">Salz</span></div></div>
